@@ -2,7 +2,7 @@
 
 from html.parser import HTMLParser
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
 import yaml
@@ -34,12 +34,16 @@ def parse_markdown(source):
     return _MARKDOWN.parse(source)
 
 
+def reference_attributes(tag):
+    return ("href", "src", "poster") if tag == "video" else ("href", "src")
+
+
 def html_references(source):
     references = []
 
     class Links(HTMLParser):
         def handle_starttag(self, tag, attrs):
-            references.extend(value for key, value in attrs if key in ("href", "src") and value)
+            references.extend(value for key, value in attrs if key in reference_attributes(tag) and value)
 
     parser = Links()
     parser.feed(source)
@@ -69,6 +73,8 @@ def split_reference(value):
         if not url.hostname:
             raise ValueError("missing hostname")
         _ = url.port
+    if "\x00" in unquote(url.path):
+        raise ValueError("embedded null byte in URL path")
     return url
 
 

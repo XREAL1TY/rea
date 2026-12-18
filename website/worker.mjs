@@ -1,3 +1,11 @@
+function mediaType(response) {
+  return response.headers
+    .get("Content-Type")
+    ?.split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+}
+
 function prefersMarkdown(accept) {
   const ranges = (accept ?? "")
     .toLowerCase()
@@ -20,7 +28,7 @@ function prefersMarkdown(accept) {
     }
     return 0;
   };
-  const markdown = quality(["text/markdown"]);
+  const markdown = quality(["text/markdown", "text/*", "*/*"]);
   return markdown > 0 && markdown > quality(["text/html", "text/*", "*/*"]);
 }
 
@@ -69,9 +77,10 @@ export default {
     }
     const original = await env.ASSETS.fetch(probe);
     const url = new URL(request.url);
+    const originalType = mediaType(original);
     const isHtml =
-      original.headers.get("Content-Type")?.startsWith("text/html") ??
-      original.status === 304;
+      originalType === "text/html" ||
+      (originalType === undefined && original.status === 304);
     if (
       ![200, 206, 304].includes(original.status) ||
       !isHtml ||
@@ -87,7 +96,11 @@ export default {
         ? new Request(markdown, request)
         : new Request(markdown, { method: "HEAD" }),
     );
-    if (!candidate.ok && ![304, 412, 416].includes(candidate.status)) {
+    const sidecarType = mediaType(candidate);
+    if (
+      (candidate.ok && sidecarType === "text/html") ||
+      (!candidate.ok && ![304, 412, 416].includes(candidate.status))
+    ) {
       await candidate.body?.cancel();
       return htmlFallback(original, request, probeChanged, env);
     }
