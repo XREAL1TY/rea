@@ -16,8 +16,9 @@ Evidence.
 
 ## Tool results
 
-Evidence-producing tools return the complete canonical Evidence record in both
-text and structured content. Read `structuredContent.normalized_result` for the
+For complete delivery, Evidence-producing tools return the canonical Evidence
+record in both text and structured content. Read
+`structuredContent.normalized_result` for the
 operation result and `structuredContent.evidence_id` for its identity.
 `raw_result` holds a provider representation distinct from that result, such
 as an upstream tool's original report, and is `null` when there is none. The same
@@ -36,10 +37,23 @@ content or only text. Failures omit `structuredContent` and carry their facts
 in text (see
 [error recovery and deadline ownership](#error-recovery-and-deadline-ownership)),
 and a forwarded provider tool can append upstream content after REA's value.
-When a tool
-whose `detail` was omitted produces Evidence over the agent result budget, that
-value is `{"summary": …, "delivery": …}`: the retained summary record and the
-facts that say it is a summary and how to page the complete record. See
+
+An explicit JavaScript application summary can append a second text block
+with a [ready-to-use fact query](../guides/javascript/javascript-application-workflows.md#retained-file-and-native-facts).
+This optional example uses the retained parent ID and leaves the Evidence
+record and first text block unchanged. REA omits it if `inspect_analysis_view`
+is disabled or the example would exceed the MCP response limit. In the
+`hot-cold` profile, load the reader with `discover_tools` before requesting
+the summary to receive the example.
+
+When you omit `detail` on a budgeted tool, a session that retains Evidence
+and offers `inspect_analysis_view` can summarize an oversized result.
+If the summary and delivery facts fit together and the session retains the
+summary, read `structuredContent.summary` and use `structuredContent.delivery.next` to page the
+complete record. If the pair exceeds the budget or the session cannot retain
+the summary, the reply is a `resource_constraint` error. The complete Evidence
+is still available. Pass `details.reported_limits.agent_budget.next.arguments`
+to `inspect_analysis_view` to read it without repeating the operation. See
 [agent result budget](limits-and-recovery.md#agent-result-budget).
 
 `compare_artifacts` does not need that Evidence sent back. Name each side once
@@ -546,7 +560,12 @@ total; historical saved views remain valid.
 `procedure_address`, `procedure_callees`, `procedure_callers`,
 `resolve_containing_procedure`, `get_call_graph` and `xrefs` also accept
 `detail: "summary"`; an omitted `detail` follows the
-[agent result budget](limits-and-recovery.md#agent-result-budget). The summary includes up to the first 64 recorded
+[agent result budget](limits-and-recovery.md#agent-result-budget). The complete
+result is returned inline when it fits. For a larger result, a session that
+retains Evidence and offers `inspect_analysis_view` retains the complete result
+and returns a summary when the summary fits. If it withholds the summary, follow
+`details.reported_limits.agent_budget.next` to page the retained result. Sessions
+without retention return complete Evidence within the transport limit. The summary includes up to the first 64 recorded
 observations within the analysis-view page byte budget (continuing via
 `coverage.next_offset`), exact source parameters and provider/profile identity, relationship
 coverage where recorded, and the retained complete parent's ID. Continue from
@@ -948,6 +967,25 @@ dependency keeps its manifest key apart from its package name. Target-specific
 tables retain their declared condition unevaluated. See
 [offline Cargo manifests](../guides/data/cargo-manifests.md) for identities, source pointers
 and resource bounds.
+
+## Offline JVM field and method declarations
+
+After `open_binary` selects a standalone class, call `inspect_jvm_members`
+with `{"table":"methods","offset":0,"limit":8}` or select `"fields"`.
+Use a class extracted from a JAR when needed. DEX uses the Android tools.
+Each call checks the selected file against its admitted digest and reads
+declarations without loading any Java code.
+
+Table order, constant-pool indexes, raw flags and original declaration byte
+ranges come from the class. Names and descriptors are decoded from JVM
+modified UTF-8. A decoding failure leaves the affected value null and
+preserves the other observations. Flag labels depend on the table and class
+version. The descriptor identifies overloads without inferring source types.
+
+The default limit is 32. A page uses the analysis-view row byte budget and
+retains at least one remaining row. `byte_limited` reports an early page end.
+Continue at `coverage.next_offset` until null. Each request produces Evidence
+for that selection. The declaration range includes its attributes.
 
 ## Offline Windows event log records
 
@@ -2328,6 +2366,14 @@ Contradictory bytes are quarantined from nested expansion and recorded with
 declared and observed hashes, trust, provenance, path, and unpacked state.
 Verified siblings continue. Comparisons classify the result as a contradiction
 and reconstruction cannot treat it as unchanged.
+
+A JAR manifest CRC32 failure stops inspection by default. With
+`integrity_policy=record-and-continue`, the manifest occurrence has
+`hash_status=unavailable` and no artifact ID. The JAR reports
+`status=unreadable` and `multi_release=null` for a single manifest in a
+complete directory. Use the same policy and an intact entry's occurrence ID
+with `extract_artifact`. The damaged manifest cannot be extracted. CRC32
+failures on other ZIP entries still stop inspection.
 
 `analyze_javascript_application` accepts the same policy in MCP and as
 `--integrity-policy` on both JavaScript CLI routes. Its result returns the

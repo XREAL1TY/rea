@@ -169,6 +169,101 @@ cliTest(
 );
 
 cliTest(
+  "reports truncated GGUF directories and tensor ranges through the CLI and MCP",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory("rea-model-gguf-truncated-");
+    const call = await modelMcp.session.call();
+    const directoryHeader = Buffer.alloc(24);
+    directoryHeader.write("GGUF");
+    directoryHeader.writeUInt32LE(3, 4);
+    directoryHeader.writeBigUInt64LE(1n, 8);
+    const directoryPath = join(root, "directory.gguf");
+    await writeFile(directoryPath, directoryHeader);
+    const directoryResult = await cli.run({
+      arguments: ["inspect-model-artifact", directoryPath, "--json"],
+    });
+    expect(directoryResult.exitCode, directoryResult.stderr).toBe(1);
+    const directoryError = parseMcpToolError(
+      await call("inspect_model_artifact", { path: directoryPath }),
+    ).error;
+    expectAdapterErrorParity(
+      directoryError,
+      directoryResult.json,
+      "inspect_model_artifact",
+    );
+    expect(directoryError).toMatchObject({
+      code: "unsupported_target",
+      category: "unsupported_target",
+      retry_class: "never",
+      details: {
+        operation: "inspect_model_artifact",
+        path: directoryPath,
+        failure_kind: "truncated",
+        format: "model",
+        offset: 24,
+        field: "directory",
+        available_bytes: 0,
+        required_bytes: 24,
+      },
+    });
+
+    const fixture = ggufFixture({
+      metadata: [],
+      tensors: [{ name: "w", type: 0, shape: [4n], offset: 0n, bytes: 16 }],
+    });
+    const tensorPath = join(root, "tensor-data.gguf");
+    const tensorBytes = fixture.bytes.subarray(0, fixture.dataOffset + 8);
+    await writeFile(tensorPath, tensorBytes);
+    const tensorResult = await cli.run({
+      arguments: ["inspect-model-artifact", tensorPath, "--json"],
+    });
+    expect(tensorResult.exitCode, tensorResult.stderr).toBe(1);
+    const expectedDetails = {
+      operation: "inspect_model_artifact",
+      path: tensorPath,
+      failure_kind: "truncated",
+      format: "model",
+      offset: fixture.dataOffset,
+      field: "tensors.w.data_offset",
+      available_bytes: 8,
+      required_bytes: 16,
+    };
+    expect(tensorResult.json).toMatchObject({
+      code: "unsupported_target",
+      category: "unsupported_target",
+      retry_class: "never",
+      details: {
+        ...expectedDetails,
+        partial_observation: {
+          normalized_result: {
+            declared_tensor_count: 1,
+            tensor_declarations: [{ name: "w", file_offset: null }],
+          },
+        },
+      },
+    });
+    const tensorError = parseMcpToolError(
+      await call("inspect_model_artifact", { path: tensorPath }),
+    ).error;
+    const cliDetails = (
+      tensorResult.json as { details: Record<string, unknown> }
+    ).details;
+    const { partial_observation: _cliPartial, ...cliFactsWithoutPartial } =
+      cliDetails;
+    expect(tensorError.details).toMatchObject({
+      ...cliFactsWithoutPartial,
+      partial_observation: {
+        kind: "retained-evidence",
+        evidence_id: expect.any(String),
+      },
+    });
+    expect(tensorError.remediation).toEqual(
+      (tensorResult.json as { remediation: unknown }).remediation,
+    );
+  },
+);
+
+cliTest(
   "preserves lowercase hyphenated GGUF architecture metadata from the published writer",
   async ({ cli }) => {
     const root = await createTestTempDirectory(
@@ -614,6 +709,46 @@ cliTest(
       },
     });
     expect(offsetFailure.error).not.toHaveProperty("recovery");
+  },
+);
+
+cliTest(
+  "reports a truncated safetensors header as truncated through the CLI and MCP",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory("rea-model-short-safetensors-");
+    const path = join(root, "short.safetensors");
+    const fixture = safetensorsFixture(
+      JSON.stringify({
+        weight: { dtype: "F32", shape: [1], data_offsets: [0, 4] },
+      }).padEnd(64, " "),
+      Buffer.alloc(4),
+    );
+    const bytes = fixture.bytes.subarray(0, 20);
+    await writeFile(path, bytes);
+    const result = await cli.run({
+      arguments: ["inspect-model-artifact", path, "--json"],
+    });
+    expect(result.exitCode, result.stderr).toBe(1);
+    const call = await modelMcp.session.call();
+    const { error } = parseMcpToolError(
+      await call("inspect_model_artifact", { path }),
+    );
+    expectAdapterErrorParity(error, result.json, "inspect_model_artifact");
+    expect(error).toMatchObject({
+      code: "unsupported_target",
+      category: "unsupported_target",
+      retry_class: "never",
+      details: {
+        operation: "inspect_model_artifact",
+        path,
+        failure_kind: "truncated",
+        format: "model",
+        offset: 0,
+        field: "header",
+        available_bytes: 20,
+        required_bytes: 72,
+      },
+    });
   },
 );
 
