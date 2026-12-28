@@ -148,13 +148,16 @@ it.each(["lint", "typed-lint"])(
       ["--debug=files", "src/fault.js"],
       ["--rules"],
       ["--print-config"],
+      ["--type-aware", "--print-config"],
       ["--print-config", "--config", "missing-config.json"],
     ]) {
       const native = spawnSync(
         process.execPath,
         [
           join(repository, "node_modules/oxlint/bin/oxlint"),
-          ...(mode === "typed-lint" ? ["--type-aware"] : []),
+          ...(mode === "typed-lint" && !args.includes("--type-aware")
+            ? ["--type-aware"]
+            : []),
           ...args,
         ],
         { cwd: root, encoding: "utf8", timeout: 15_000 },
@@ -200,6 +203,27 @@ it.each(["lint", "typed-lint"])(
     );
   },
 );
+
+it.each([
+  { args: [], threads: 1 },
+  { args: ["--threads=1"], threads: 1 },
+  { args: ["--threads", "2"], threads: 2 },
+  { args: ["--type-aware"], threads: 1 },
+  { args: ["--type-aware", "--threads=2", "--format=json"], threads: 2 },
+])("preserves typed lint options with $args", async ({ args, threads }) => {
+  const root = await fixture();
+  await writeFile(join(root, "src/example.js"), "export const example = 1;\n");
+  const result = invoke(root, "typed-lint", ...args, "--", "src/example.js");
+  expect(result.status, result.stderr).toBe(0);
+  const report = await readFile(
+    join(root, ".cache/static-checks/typed-oxlint.json"),
+    "utf8",
+  );
+  expect(JSON.parse(report)).toMatchObject({
+    number_of_files: 1,
+    threads_count: threads,
+  });
+});
 
 it("does not create a report for an Oxlint information query", async () => {
   const root = await fixture();
@@ -638,6 +662,10 @@ it("limits typed diagnostics to selected files and runs full typed lint for over
   const runChanged = (files: readonly string[] | null) =>
     invokeWithEnvironment(root, "typed-lint-changed", {
       ...process.env,
+      GITHUB_ACTIONS: "true",
+      GOMAXPROCS: undefined,
+      GOMEMLIMIT: undefined,
+      OXC_LOG: "debug",
       CI_TYPED_LINT_FILES: JSON.stringify(files),
     });
 
@@ -655,6 +683,9 @@ it("limits typed diagnostics to selected files and runs full typed lint for over
     const broken = runChanged(files);
     expect(broken.error).toBeUndefined();
     expect(broken.status).toBe(1);
+    expect(broken.stderr).toContain(
+      `Starting linter with ${files === null ? 1 : 2} workers`,
+    );
     expect(broken.stderr).toContain("typescript(switch-exhaustiveness-check)");
     expect(broken.stderr).toContain("src/broken.ts");
   }

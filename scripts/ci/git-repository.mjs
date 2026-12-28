@@ -5,19 +5,45 @@ const sourcePathsByDestination = (diff) => {
   const fields = diff.split("\0");
   const changes = new Map();
   for (let i = 0; fields[i];) {
-    const status = fields[i++];
+    const [, , oldId, newId, status] = fields[i++].split(" ");
     const path = fields[i++];
     const next = status.startsWith("R") ? fields[i++] : path;
-    changes.set(next, status === "A" || status === "T" ? undefined : path);
+    changes.set(
+      next,
+      status === "A" || status === "T"
+        ? { newId }
+        : { oldPath: path, oldId, newId },
+    );
   }
   return changes;
 };
 
-export const gitRepository = (cwd = process.cwd()) => {
+const prefetchBlobs = (cwd, revision, paths) => {
+  const lines = paths.filter((path) => !/[\r\n]/u.test(path));
+  if (lines.length < 2) return;
+  execFileSync(
+    "git",
+    [
+      "--literal-pathspecs",
+      "backfill",
+      "--no-sparse",
+      "--no-walk",
+      "--children",
+      revision,
+      "--stdin",
+    ],
+    { cwd, input: "--\n" + lines.join("\n") + "\n" },
+  );
+};
+
+export const gitRepository = (
+  cwd = process.cwd(),
+  { prefetch = false } = {},
+) => {
   const maxBuffer = 512 * 1024 * 1024;
   const git = (...args) =>
-    execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
-  const readBlobs = (revision, paths, requests) => {
+    execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer }).trimEnd();
+  const readBlobs = (revision, paths, requests, limit = maxBuffer) => {
     if (!paths.length) return new Map();
     const output = execFileSync(
       "git",
@@ -25,7 +51,7 @@ export const gitRepository = (cwd = process.cwd()) => {
       {
         cwd,
         input: requests.join("\0") + "\0",
-        maxBuffer,
+        maxBuffer: limit,
       },
     );
     const contents = new Map();
@@ -42,6 +68,8 @@ export const gitRepository = (cwd = process.cwd()) => {
     return contents;
   };
   return {
+    gitPath: (path) =>
+      git("rev-parse", "--path-format=absolute", "--git-path", path),
     mergeBase: (base, head) => git("merge-base", base, head),
     isAncestor: (ancestor, head) => isGitAncestor(ancestor, head, cwd),
     changedFiles: (base, head) =>
@@ -50,16 +78,21 @@ export const gitRepository = (cwd = process.cwd()) => {
         .filter(Boolean),
     changedSources: (base, staged) => {
       const changes = sourcePathsByDestination(
-        git(
-          "diff",
-          "--name-status",
-          "-z",
-          "--find-renames",
-          "--diff-filter=AMRT",
-          ...(staged ? ["--cached"] : []),
-          "--end-of-options",
-          base,
-          "--",
+        execFileSync(
+          "git",
+          [
+            "diff",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "--find-renames",
+            "--diff-filter=AMRT",
+            ...(staged ? ["--cached"] : []),
+            "--end-of-options",
+            base,
+            "--",
+          ],
+          { cwd, encoding: "utf8", maxBuffer },
         ),
       );
       if (!staged) {
@@ -69,23 +102,37 @@ export const gitRepository = (cwd = process.cwd()) => {
           "--others",
           "--exclude-standard",
         ).split("\0"))
-          if (path) changes.set(path, undefined);
+          if (path) changes.set(path, {});
       }
       return changes;
     },
     readFile: (revision, path) => git("show", `${revision}:${path}`),
+    regularFilesAtHead: (paths) => {
+      const modes = git(
+        "--literal-pathspecs",
+        "ls-tree",
+        "-rz",
+        "--format=%(objectmode)",
+        "HEAD",
+        "--",
+        ...paths,
+      )
+        .split("\0")
+        .filter(Boolean);
+      return (
+        modes.length === paths.length &&
+        modes.every((mode) => mode === "100644" || mode === "100755")
+      );
+    },
     listFiles: (revision, directories) =>
       git("ls-tree", "-r", "-z", "--name-only", revision, "--", ...directories)
         .split("\0")
         .filter(Boolean),
-    readIndex: (paths) =>
-      readBlobs(
-        "index",
-        paths,
-        paths.map((path) => `:0:${path}`),
-      ),
+    readChangedBlobs: (ids, staged) =>
+      readBlobs("diff", ids, ids, staged ? maxBuffer * 2 : maxBuffer),
     readFiles: (revision, paths) => {
       if (!paths.length) return new Map();
+      if (prefetch) prefetchBlobs(cwd, revision, paths);
       const objects = new Map();
       const smallSnapshot =
         paths.length <= 32 && /^[0-9a-f]{40}$/iu.test(revision);

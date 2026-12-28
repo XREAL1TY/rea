@@ -138,12 +138,16 @@ try {
   if (!informationQuery && !duplicateInformationQuery)
     await mkdir(reportRoot, { recursive: true });
   const changed = mode === "typed-lint-changed";
+  const typeAwareFlags =
+    changed || (mode === "typed-lint" && values["type-aware"] !== true)
+      ? ["--type-aware"]
+      : [];
   const typedReportPath = join(reportRoot, "typed-oxlint.json");
   if (changed) await rm(typedReportPath, { force: true });
   const changedFiles = changed ? parseChangedLintFiles() : null;
   if (informationQuery) {
     const result = run("oxlint", "bin/oxlint", [
-      ...(mode === "typed-lint" ? ["--type-aware"] : []),
+      ...typeAwareFlags,
       ...extraArguments,
     ]);
     process.stdout.write(result.stdout);
@@ -162,8 +166,10 @@ try {
         "Changed file list exceeds the CI output limit. Running full typed lint.",
       );
     const configuredThreads = Number(process.env.REA_OXLINT_THREADS);
+    const githubActions = process.env.GITHUB_ACTIONS === "true";
+    const changedInActions = githubActions && changedFiles !== null;
     const defaultUntypedThreads = Math.min(
-      process.env.GITHUB_ACTIONS === "true" ? 4 : 2,
+      githubActions ? 4 : 2,
       availableParallelism(),
     );
     const untypedThreads =
@@ -174,11 +180,10 @@ try {
       "oxlint",
       "bin/oxlint",
       [
-        ...(typed
-          ? ["--type-aware", "--threads", "1"]
-          : values.threads !== undefined
-            ? []
-            : ["--threads", String(untypedThreads)]),
+        ...typeAwareFlags,
+        ...(values.threads === undefined
+          ? ["--threads", typed ? "1" : String(untypedThreads)]
+          : []),
         ...(changed ? [] : options),
         ...(values.format === "json" ? [] : ["--format", "json"]),
         ...(changed ? [] : paths),
@@ -200,8 +205,10 @@ try {
                 "../../node_modules/.bin",
                 process.platform === "win32" ? "tsgolint.cmd" : "tsgolint",
               ),
-            GOMAXPROCS: process.env.GOMAXPROCS ?? "1",
-            GOMEMLIMIT: process.env.GOMEMLIMIT ?? "1024MiB",
+            GOMAXPROCS:
+              process.env.GOMAXPROCS ?? (changedInActions ? "2" : "1"),
+            GOMEMLIMIT:
+              process.env.GOMEMLIMIT ?? (changedInActions ? "3GiB" : "1024MiB"),
           }
         : process.env,
     );

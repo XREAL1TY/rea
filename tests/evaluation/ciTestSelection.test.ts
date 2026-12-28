@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 
 import { expect, it } from "vitest";
 
+import { MODULE_TEST_OWNERS } from "../../scripts/ci/test-owners.mjs";
 import {
   parseTestSelection,
   planTestSelection,
@@ -18,15 +19,22 @@ const group = fileURLToPath(
   new URL("../../scripts/ci/test-group.mjs", import.meta.url),
 );
 
-const selectedEnvironment = (shards: number, ...files: string[]) => ({
-  ...process.env,
-  CI_TEST_SELECTION: JSON.stringify({
+const exactRunner = fileURLToPath(
+  new URL("../../scripts/run-exact-tests.mjs", import.meta.url),
+);
+
+const selectedPlan = (shards: number, ...files: string[]) =>
+  JSON.stringify({
     version: 3,
     mode: "selected",
     reason: "Explicitly selected test files",
     files,
     shards,
-  }),
+  });
+
+const selectedEnvironment = (shards: number, ...files: string[]) => ({
+  ...process.env,
+  CI_TEST_SELECTION: selectedPlan(shards, ...files),
 });
 
 const plan = (files: readonly string[], sources: Record<string, string>) =>
@@ -35,6 +43,7 @@ const plan = (files: readonly string[], sources: Record<string, string>) =>
     event: "pull_request",
     tier: "fast",
     code: true,
+    packageChecks: false,
     snapshot: {
       list: () => Object.keys(sources),
       read: (paths) =>
@@ -161,6 +170,204 @@ it("traces relative Vitest imports through helpers and type arguments", () => {
   expect(selectedFiles(result)).toEqual([direct, actual, mocked]);
 });
 
+it("revisits earlier helpers as encoded imports reach new module names", () => {
+  const changed = "src/domain/input.ts";
+  const consumer = "tests/evaluation/consumer.test.ts";
+  const result = plan([changed], {
+    [changed]: "",
+    [consumer]: 'import "../support/wrapper.mjs";',
+    "tests/support/wrapper.mts": 'export { read } from "./reader.mjs";',
+    "tests/support/reader.mts":
+      'export { read } from "../../src/domain/%69nput.js";',
+    "tests/evaluation/unrelated.test.ts": 'import "../other/wrapper.mjs";',
+  });
+  expect(selectedFiles(result)).toEqual([consumer]);
+});
+
+const portableReportTests = [
+  "tests/boundary/filesystem/ciSummaryText.test.ts",
+  "tests/boundary/filesystem/ciTestHistory.test.ts",
+  "tests/boundary/filesystem/ciTestReports.test.ts",
+  "tests/boundary/filesystem/ciTestReportSourceContainment.test.ts",
+  "tests/boundary/filesystem/ciTestSequencer.test.ts",
+];
+const timingReportTests = [
+  "tests/boundary/filesystem/ciFailureReport.test.ts",
+  "tests/boundary/filesystem/ciFailureReportBudget.test.ts",
+  "tests/boundary/filesystem/ciFeedback.test.ts",
+  "tests/boundary/filesystem/ciJobTimingsBatch.test.ts",
+];
+const jobTimings = "scripts/ci/job-timings.mjs";
+const testingGuides = ["docs/development/testing.md", "docs/testing-lanes.md"];
+const routingTests = [
+  "tests/boundary/filesystem/ciChangePlanLifecycleScripts.test.ts",
+  "tests/boundary/filesystem/ciChangeScope.test.ts",
+  "tests/boundary/filesystem/ciFeedback.test.ts",
+  "tests/boundary/filesystem/ciPrEvents.test.ts",
+  "tests/boundary/filesystem/ciQualification.test.ts",
+  "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+  "tests/boundary/filesystem/ciTestReports.test.ts",
+  "tests/evaluation/ciTestSelection.test.ts",
+  "tests/process-global/curatedWindowsLane.test.ts",
+];
+
+it("selects the CI routing tests only for edits to the path table, tests and changelog", () => {
+  const table = "scripts/ci/scopes.mjs";
+  const changed = "tests/evaluation/extra.test.ts";
+  const sources: Record<string, string> = {
+    ...Object.fromEntries(routingTests.map((test) => [test, ""])),
+    [table]: "",
+    "CHANGELOG.md": "",
+    [changed]: "",
+    "tests/evaluation/unrelated.test.ts": "",
+    "src/domain/example.ts": "",
+  };
+  expect(selectedFiles(plan([table], sources))).toEqual(routingTests);
+  expect(
+    selectedFiles(plan([table, "CHANGELOG.md", changed], sources)),
+  ).toEqual([...routingTests, changed].sort());
+  for (const owner of routingTests) {
+    const { [owner]: _missing, ...remaining } = sources;
+    expectFullPlan(
+      plan([table], remaining),
+      `Missing test owner ${owner} for ${table}`,
+    );
+  }
+  expectFullPlan(plan([table], {}), `Missing lane path change input: ${table}`);
+  expectFullPlan(
+    plan([table, "src/domain/example.ts"], sources),
+    "Mixed lane path change: src/domain/example.ts",
+  );
+  expectFullPlan(
+    plan([table, "scripts/ci/lanes.mjs"], sources),
+    "Shared boundary: scripts/ci/lanes.mjs",
+  );
+});
+
+it("selects shared and dedicated verifier workflow tests with their changed consumers", () => {
+  const sqlite = ".github/workflows/sqlite-runtime.yml";
+  const capture = ".github/workflows/real-web-network-captures.yml";
+  const helper = "tests/support/workflowGit.ts";
+  const consumer = "tests/boundary/filesystem/checkouts.test.ts";
+  const changed = "tests/evaluation/extra.test.ts";
+  const notes = "tests/boundary/filesystem/releaseNotes.test.ts";
+  const guideReader = "tests/evaluation/guideReader.test.ts";
+  const common = [
+    "tests/boundary/filesystem/ciCachePolicy.test.ts",
+    "tests/boundary/filesystem/ciChangeScope.test.ts",
+    "tests/boundary/filesystem/ciJobTimings.test.ts",
+    "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+    "tests/boundary/filesystem/workflowActionPinning.test.ts",
+  ];
+  const checkout = "tests/boundary/filesystem/ciProviderCheckouts.test.ts";
+  const download = "tests/boundary/filesystem/nativeProfileDownload.test.ts";
+  const dedicated: Record<string, string[]> = {
+    [checkout]: [
+      "ghidra-bridge-sources",
+      "real-agentenv",
+      "real-apk-signature",
+      "real-binary-layout",
+      "real-browser",
+      "real-go-binary",
+      "real-javascript-recovery",
+      "real-recorded-crash",
+      "real-web-network-captures",
+      "real-web-runtime",
+      "real-web-source-map",
+    ],
+    [download]: ["real-web-network-captures"],
+    "tests/boundary/filesystem/ciBuildArchives.test.ts": [
+      "real-client-registration",
+    ],
+    "tests/boundary/filesystem/ghidraBridgeSources.test.ts": [
+      "ghidra-bridge-sources",
+    ],
+    "tests/boundary/filesystem/realJvmArchivesWorkflow.test.ts": [
+      "real-jvm-archives",
+    ],
+    "tests/boundary/filesystem/releaseWorkflow.test.ts": [
+      "website-check",
+      "website-contributors",
+      "website-pages",
+    ],
+    "tests/evaluation/providerRequiredCases.test.ts": [
+      "real-packet-capture",
+      "real-signal-recording",
+    ],
+  };
+  const workflows = new Set([
+    "real-android-metadata",
+    "real-evm-interface",
+    "real-jvm-class-identity",
+    "real-jvm-source",
+    "real-rizin",
+    "sqlite-runtime",
+    ...Object.values(dedicated).flat(),
+  ]);
+  const sources: Record<string, string> = {
+    ...Object.fromEntries(
+      [...common, ...Object.keys(dedicated)].map((file) => [file, ""]),
+    ),
+    ...Object.fromEntries(
+      [...workflows].map((name) => [`.github/workflows/${name}.yml`, ""]),
+    ),
+    [helper]: "",
+    [consumer]: 'import "../../support/workflowGit.js";',
+    [changed]: "",
+    "CHANGELOG.md": "",
+    [notes]: 'readFile("CHANGELOG.md");',
+    ...Object.fromEntries(testingGuides.map((path) => [path, ""])),
+    [guideReader]: 'readFile("docs/testing-lanes.md");',
+    "tests/evaluation/unrelated.test.ts": "",
+  };
+  for (const name of workflows) {
+    const workflow = `.github/workflows/${name}.yml`;
+    const expected = [
+      ...common,
+      ...Object.entries(dedicated)
+        .filter(([, names]) => names.includes(name))
+        .map(([test]) => test),
+    ].toSorted();
+    expect(selectedFiles(plan([workflow], sources)), name).toEqual(expected);
+    for (const path of [workflow, ...expected]) {
+      const { [path]: _removed, ...rest } = sources;
+      expect(plan([workflow], rest), `${name} without ${path}`).toMatchObject({
+        mode: "full",
+      });
+    }
+  }
+  const paths = [sqlite, capture, helper, changed];
+  expect(selectedFiles(plan(paths, sources))).toEqual(
+    [...common, checkout, download, consumer, changed].toSorted(),
+  );
+  const withNotes = [...paths, "CHANGELOG.md", ...testingGuides];
+  expect(selectedFiles(plan(withNotes, sources))).toEqual(
+    [
+      ...common,
+      checkout,
+      download,
+      consumer,
+      changed,
+      notes,
+      guideReader,
+    ].toSorted(),
+  );
+  for (const path of withNotes) {
+    const { [path]: _removed, ...rest } = sources;
+    expect(plan(withNotes, rest)).toMatchObject({ mode: "full" });
+  }
+  for (const other of [
+    ".github/workflows/ci.yml",
+    ".github/workflows/real-new.yml",
+    "README.md",
+    "src/domain/Value.ts",
+    "tests/support/other.ts",
+  ])
+    expect(plan([sqlite, other], { ...sources, [other]: "" })).toMatchObject({
+      mode: "full",
+    });
+});
+
 it("selects the policy tests for changes to the pull request title workflow", () => {
   const workflow = ".github/workflows/pr-title.yml";
   const titles = "tests/boundary/filesystem/ciPrEvents.test.ts";
@@ -188,6 +395,213 @@ it("selects the policy tests for changes to the pull request title workflow", ()
     plan([workflow, ".github/workflows/ci.yml"], sources),
     "Input is not traced to tests: .github/workflows/ci.yml",
   );
+});
+
+it.each([
+  {
+    kind: "module owners",
+    inputs: ["scripts/ci/test-owners.mjs"],
+    dedicated: [...routingTests, ...Object.values(MODULE_TEST_OWNERS).flat()],
+    unrelated: "scripts/ci/test-references.mjs",
+  },
+  {
+    kind: "test references",
+    inputs: ["scripts/ci/test-references.mjs"],
+    dedicated: [
+      ...routingTests,
+      "tests/boundary/filesystem/nixWorkflow.test.ts",
+    ],
+    unrelated: "scripts/ci/change-plan.mjs",
+  },
+  {
+    kind: "change planner",
+    inputs: ["scripts/ci/change-plan.mjs", "scripts/ci/change-plan.d.mts"],
+    dedicated: routingTests,
+    unrelated: "scripts/ci/scopes.mjs",
+  },
+  {
+    kind: "portable report",
+    inputs: ["scripts/ci/test-history.mjs", "scripts/ci/test-report.mjs"],
+    dedicated: portableReportTests,
+    unrelated: "scripts/ci/static-check-report.mjs",
+  },
+  {
+    kind: "static report",
+    inputs: [
+      "scripts/ci/duplicate-report-path.mjs",
+      "scripts/ci/static-check-report.mjs",
+    ],
+    dedicated: [
+      "tests/boundary/filesystem/ciFailureReport.test.ts",
+      "tests/boundary/filesystem/ciFeedback.test.ts",
+      "tests/boundary/filesystem/ciStaticArtifacts.test.ts",
+      "tests/boundary/filesystem/staticCheckReports.test.ts",
+      "tests/boundary/filesystem/staticTaskCache.test.ts",
+      "tests/boundary/filesystem/typedLintRules.test.ts",
+    ],
+    unrelated: "scripts/ci/test-history.mjs",
+  },
+  {
+    kind: "timing report",
+    inputs: [
+      ".github/workflows/ci-timings.yml",
+      "scripts/ci/failure-report.d.mts",
+      "scripts/ci/failure-report.mjs",
+      "scripts/ci/job-timings-batch.mjs",
+    ],
+    dedicated: timingReportTests,
+    unrelated: ".github/workflows/cache-retention.yml",
+  },
+  {
+    kind: "job timings",
+    inputs: [jobTimings],
+    dedicated: [...portableReportTests, ...timingReportTests],
+    unrelated: "scripts/ci/test-history.mjs",
+  },
+  {
+    kind: "cache retention",
+    inputs: [
+      ".github/workflows/cache-retention.yml",
+      "scripts/ci/cache-retention.mjs",
+    ],
+    dedicated: ["tests/boundary/filesystem/ciCacheRetention.test.ts"],
+    unrelated: ".github/workflows/ci-timings.yml",
+  },
+  {
+    kind: "platform gate",
+    inputs: [
+      "scripts/ci/darwin-gate-candidates.mjs",
+      "scripts/ci/darwin-gated-tests.mjs",
+    ],
+    dedicated: [
+      "tests/boundary/cli/developmentTests.test.ts",
+      "tests/boundary/filesystem/ciDarwinGatedTests.test.ts",
+      "tests/boundary/filesystem/ciTestProjects.test.ts",
+      "tests/boundary/filesystem/ciTestReports.test.ts",
+      "tests/evaluation/ciTestSelection.test.ts",
+      "tests/process-global/curatedWindowsLane.test.ts",
+    ],
+    unrelated: "scripts/ci/cache-retention.mjs",
+  },
+])(
+  "checks all $kind inputs together and isolates them from other edits",
+  ({ kind, inputs, dedicated, unrelated }) => {
+    const owners = [
+      ...new Set([
+        "tests/boundary/filesystem/ciCachePolicy.test.ts",
+        "tests/boundary/filesystem/ciChangeScope.test.ts",
+        "tests/boundary/filesystem/ciJobTimings.test.ts",
+        "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+        "tests/boundary/filesystem/workflowActionPinning.test.ts",
+        ...dedicated,
+      ]),
+    ];
+    const other = "tests/boundary/filesystem/unrelated.test.ts";
+    const sources = Object.fromEntries(
+      [
+        ...inputs,
+        ...owners,
+        unrelated,
+        jobTimings,
+        other,
+        "CHANGELOG.md",
+        ...testingGuides,
+        "docs/unrelated.md",
+        "src/value.ts",
+      ].map((file) => [file, ""]),
+    );
+    for (const path of inputs) {
+      expect(selectedFiles(plan([path], sources))).toEqual(owners.toSorted());
+      for (const owner of owners) {
+        const { [owner]: _missing, ...rest } = sources;
+        expectFullPlan(
+          plan([path], rest),
+          `Missing test owner ${owner} for ${path}`,
+        );
+      }
+    }
+    const changed = [...inputs, other, "CHANGELOG.md", ...testingGuides];
+    expect(selectedFiles(plan(changed, sources))).toEqual(
+      [...owners, other].toSorted(),
+    );
+    for (const missing of inputs) {
+      const { [missing]: _missing, ...rest } = sources;
+      expectFullPlan(
+        plan([missing], rest),
+        `Missing ${kind} input: ${missing}`,
+      );
+      const remaining = inputs.filter((path) => path !== missing);
+      if (remaining.length)
+        expectFullPlan(
+          plan(remaining, rest),
+          `Missing ${kind} input: ${missing}`,
+        );
+    }
+    for (const missing of [other, "CHANGELOG.md", ...testingGuides]) {
+      const { [missing]: _missing, ...rest } = sources;
+      expectFullPlan(
+        plan(changed, rest),
+        `Missing ${kind} change input: ${missing}`,
+      );
+    }
+    for (const shared of [
+      "scripts/ci/plan.mjs",
+      "scripts/ci/test-selection.mjs",
+      "scripts/ci/github-api.mjs",
+      "scripts/ci/summary-text.mjs",
+    ])
+      expectFullPlan(
+        plan([...inputs, shared], sources),
+        `Shared boundary: ${shared}`,
+      );
+    for (const path of ["src/value.ts", "docs/unrelated.md"])
+      expectFullPlan(
+        plan([...changed, path], sources),
+        `Mixed ${kind} change: ${path}`,
+      );
+    for (const otherGroup of [unrelated, jobTimings])
+      if (!inputs.includes(otherGroup))
+        expect(plan([...inputs, otherGroup], sources)).toMatchObject({
+          mode: "full",
+        });
+  },
+);
+
+it.each([
+  "scripts/ci/coverage-blob-reporter.mjs",
+  "scripts/ci/coverage-files-reporter.mjs",
+  "scripts/ci/coverage-merge-provider.mjs",
+  "scripts/ci/coverage-ranges.mjs",
+])("selects the full-coverage report tests for %s", (path) => {
+  const owners = [
+    "tests/boundary/filesystem/ciChangeScope.test.ts",
+    "tests/boundary/filesystem/ciCoverageReports.test.ts",
+    "tests/boundary/filesystem/ciFeedback.test.ts",
+    "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+    "tests/boundary/filesystem/ciTestReports.test.ts",
+    "tests/boundary/filesystem/knipBuild.test.ts",
+  ];
+  const tests = Object.fromEntries(owners.map((test) => [test, ""]));
+  const sources = {
+    ...tests,
+    [path]: "",
+    "tests/boundary/filesystem/unrelated.test.ts": "",
+  };
+  expect(selectedFiles(plan([path], sources))).toEqual(owners);
+  expectFullPlan(plan([path], tests), `Missing coverage reporter ${path}`);
+  for (const owner of owners) {
+    const { [owner]: _missing, ...remaining } = sources;
+    expectFullPlan(
+      plan([path], remaining),
+      `Missing test owner ${owner} for ${path}`,
+    );
+  }
+  for (const shared of [
+    "scripts/ci/test-blob-reporter.mjs",
+    "scripts/ci/junit-reporter.mjs",
+    "scripts/ci/test-timing-reporter.mjs",
+  ])
+    expectFullPlan(plan([path, shared], sources), `Shared boundary: ${shared}`);
 });
 
 it("selects a registry guard when a named test changes or moves", () => {
@@ -270,6 +684,10 @@ it("selects tests that start the built runtime beside a changed presentation own
     "tests/fixtures/wrapper.ts": 'read("tests/fixtures/router.ts");',
     "tests/fixtures/router.ts": 'read("tests/fixtures/client.ts");',
     "tests/fixtures/client.ts": 'import "../support/launch.js";',
+    "src/server/sibling.test.ts":
+      'import "./recovery.js"; resolve("dist/main.js");',
+    "tests/boundary/mcp/encoded.test.ts":
+      'import "../../../src/%73erver/recovery.js"; resolve("dist/main.js");',
     "tests/boundary/mcp/direct.test.ts":
       'import "../../../src/server/recovery.js"; resolve("dist/main.js");',
     "tests/boundary/mcp/helper.test.ts":
@@ -286,7 +704,9 @@ it("selects tests that start the built runtime beside a changed presentation own
       'import { Ajv2020 } from "ajv/dist/2020.js"; import "../../../src/server/recovery.js";',
   };
   expect(selectedFiles(plan(["src/server/Core.ts"], sources))).toEqual([
+    "src/server/sibling.test.ts",
     "tests/boundary/mcp/direct.test.ts",
+    "tests/boundary/mcp/encoded.test.ts",
     "tests/boundary/mcp/helper.test.ts",
     "tests/boundary/mcp/joined.test.ts",
     "tests/boundary/mcp/named.test.ts",
@@ -624,6 +1044,33 @@ it("selects adapter and packaging tests for every owned bridge group and fails c
   );
 });
 
+it("selects ZIP64 consumer tests after a shared tail reader change", () => {
+  const reader = "src/resources/Zip64TailReader.ts";
+  const unitTest = "src/artifacts/Zip64TailReader.test.ts";
+  const consumerTests = [
+    "src/artifacts/Zip64TailCompatibility.test.ts",
+    "src/artifacts/ZipArtifactReader.test.ts",
+    "src/artifacts/ZipMemberRegion.test.ts",
+    "tests/acceptance/artifactZipLeadingBytes.test.ts",
+    "tests/acceptance/artifactZipOptionalZip64.test.ts",
+    "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
+    "tests/boundary/filesystem/zip64LeadingBytes.test.ts",
+    "tests/boundary/filesystem/zipArchiveContents.test.ts",
+    "tests/boundary/providers/desktopEmptyZip.test.ts",
+    "tests/boundary/providers/desktopZipComments.test.ts",
+    "tests/boundary/providers/desktopZipPython.test.ts",
+  ];
+  const sources = {
+    [reader]: "",
+    [unitTest]: 'import "../resources/Zip64TailReader.js";',
+    ...Object.fromEntries(consumerTests.map((path) => [path, ""])),
+    "tests/acceptance/unrelatedArtifact.test.ts": "",
+  };
+  expect(selectedFiles(plan([reader], sources))).toEqual(
+    [unitTest, ...consumerTests].toSorted(),
+  );
+});
+
 it("includes the declared integration test for managed pointer row changes", () => {
   const changed = "src/domain/managed/managedMemberPointers.ts";
   const direct = "src/dotnet/ManagedMemberPointerBudget.test.ts";
@@ -639,6 +1086,45 @@ it("includes the declared integration test for managed pointer row changes", () 
   expectFullPlan(
     plan([changed], sources),
     `Missing test owner ${owner} for ${changed}`,
+  );
+});
+
+it.each([
+  "scripts/verify-example.mjs",
+  "scripts/lib/example.mjs",
+  "scripts/lib/example.js",
+  "scripts/lib/example.ts",
+])(
+  "includes the verifier CDP inventory when selecting tests for %s",
+  (path) => {
+    const inventory = "tests/evaluation/verifierCdpCommands.test.ts";
+    const consumer = "tests/boundary/filesystem/verifier.test.ts";
+    const sources = {
+      [inventory]: "",
+      [consumer]: `import "../../../${path}";`,
+      [path]: "",
+    };
+
+    expect(selectedFiles(plan([path], sources))).toEqual([consumer, inventory]);
+  },
+);
+
+it("preserves full selection and skips scripts outside the CDP inventory", () => {
+  const consumer = "tests/boundary/filesystem/verifier.test.ts";
+  const sources = {
+    "tests/evaluation/verifierCdpCommands.test.ts": "",
+    [consumer]: 'import "../../../scripts/lib/example.mts";',
+    "scripts/lib/example.mts": "",
+    "scripts/verify-unused.mjs": "",
+  };
+
+  expect(selectedFiles(plan(["scripts/lib/example.mts"], sources))).toEqual([
+    consumer,
+  ]);
+  expect(selectedFiles(plan([consumer], sources))).toEqual([consumer]);
+  expectFullPlan(
+    plan(["scripts/verify-unused.mjs"], sources),
+    "No test imports, names or sits beside a changed path",
   );
 });
 
@@ -795,6 +1281,96 @@ it("selects static URL template consumers alongside quoted fixture URLs", () => 
       "new URL(`../../fixtures/card.json` + suffix, import.meta.url);",
   });
   expect(selectedFiles(result)).toEqual([direct, indirect]);
+});
+
+it("traces module URL queries and fragments without trimming CommonJS filenames", () => {
+  const fixture = "tests/fixtures/value.mjs";
+  const direct = "tests/boundary/cli/direct.test.ts";
+  const helper = "tests/boundary/cli/helper.test.ts";
+  const query = "tests/boundary/cli/query.test.ts";
+  const url = "tests/boundary/cli/url.test.ts";
+  const common = "tests/boundary/cli/common.test.ts";
+  const sources = {
+    [fixture]: "export default 1;",
+    [direct]: 'import "../../fixtures/value.mjs";',
+    [helper]: 'import "../../fixtures/read.mjs";',
+    "tests/fixtures/read.mjs": 'import.meta.resolve("./value.mjs#part");',
+    [query]: 'import("../../fixtures/value.mjs?attempt=pass");',
+    [url]: 'new URL("../../fixtures/value.mjs#part?query", import.meta.url);',
+    "tests/boundary/cli/static.test.ts":
+      'import value from "../../fixtures/value.mjs?raw";',
+    "tests/boundary/cli/vitest.test.ts":
+      'vi.importActual("../../fixtures/value.mjs?fresh");',
+    [common]: 'import "../../fixtures/read.cjs";',
+    "tests/fixtures/read.cjs":
+      'require("./value.mjs#copy"); require.resolve("./value.mjs#copy");',
+  };
+  expect(selectedFiles(plan([fixture], sources))).toEqual([
+    direct,
+    helper,
+    query,
+    "tests/boundary/cli/static.test.ts",
+    url,
+    "tests/boundary/cli/vitest.test.ts",
+  ]);
+});
+
+it("decodes module URL paths exactly once while keeping require paths literal", () => {
+  const fixture = "tests/fixtures/value.mjs";
+  const direct = "tests/boundary/cli/direct.test.ts";
+  const encoded = "tests/boundary/cli/encoded.test.ts";
+  const url = "tests/boundary/cli/url.test.ts";
+  const sources = {
+    [fixture]: "export default 1;",
+    [direct]: 'import "../../fixtures/value.mjs";',
+    [encoded]: 'import("../../fixtures/%76alue.mjs?fresh");',
+    [url]: 'new URL("../../fixtures/%76alue.mjs#part", import.meta.url);',
+    "tests/boundary/cli/twice.test.ts":
+      'import "../../fixtures/%2576alue.mjs";',
+    "tests/boundary/cli/malformed.test.ts": 'import "../../fixtures/%zz.mjs";',
+    "tests/boundary/cli/common.test.ts": 'import "../../fixtures/read.cjs";',
+    "tests/fixtures/read.cjs": 'require("./%76alue.mjs");',
+  };
+  expect(selectedFiles(plan([fixture], sources))).toEqual([
+    direct,
+    encoded,
+    url,
+  ]);
+});
+
+it("adds possible fixture URL readers without using them as proof of coverage", () => {
+  const fixture = "tests/fixtures/golden/archive/sample.xml";
+  const exact = "tests/boundary/mcp/exact.test.ts";
+  const dynamic = "tests/boundary/filesystem/golden.test.ts";
+  const indirect = "tests/boundary/mcp/indirect.test.ts";
+  const sources = {
+    [fixture]: "",
+    "tests/boundary/mcp/encoded.test.ts":
+      "new URL(`../../fixtures/%67olden/${path}`, import.meta.url);",
+    [dynamic]: "new URL(`../../fixtures/golden/${path}`, import.meta.url);",
+    [indirect]: 'import "../../fixtures/golden/archive/read.js";',
+    "tests/fixtures/golden/archive/read.ts":
+      "new URL(`./${name}`, import.meta.url,);",
+    "tests/boundary/mcp/sibling.test.ts":
+      "new URL(`../../fixtures/gold/${name}`, import.meta.url);",
+    "tests/boundary/mcp/example.test.ts":
+      'const sample = "new URL(`../../fixtures/golden/${name}`, import.meta.url)";',
+    "tests/boundary/mcp/other.test.ts":
+      "new URL(`../../fixtures/golden/${name}`, other);",
+  };
+  expectFullPlan(
+    plan([fixture], sources),
+    `Input is not traced to tests: ${fixture}`,
+  );
+  expect(
+    selectedFiles(
+      plan([fixture], {
+        ...sources,
+        [exact]:
+          'new URL("../../fixtures/golden/archive/sample.xml", import.meta.url);',
+      }),
+    ),
+  ).toEqual([dynamic, "tests/boundary/mcp/encoded.test.ts", exact, indirect]);
 });
 
 it("keeps the full plan when fixture consumers exist only in examples", () => {
@@ -1028,10 +1604,41 @@ it.each([
   });
 });
 
-it("runs each selected file on one shard and still permits developer case filters", async () => {
-  const exact = fileURLToPath(
-    new URL("../../scripts/run-exact-tests.mjs", import.meta.url),
+it("runs the exact union of curated and affected Windows files once", async () => {
+  const curated = "tests/evaluation/reasonMarker.test.ts";
+  const shared = "tests/evaluation/recordPredicateGuard.test.ts";
+  const affected = "tests/evaluation/moduleReExportGuard.test.ts";
+  const root = await createTestTempDirectory("rea-windows-selection-");
+  const report = join(root, "union.json");
+  await execute(
+    process.execPath,
+    [
+      exactRunner,
+      "ci-windows-curated",
+      "--reporter=json",
+      `--outputFile.json=${report}`,
+      curated,
+      shared,
+    ],
+    {
+      env: {
+        ...process.env,
+        CI_CURATED_WINDOWS_SELECTION: selectedPlan(1, shared, affected),
+      },
+    },
   );
+  const result = JSON.parse(await readFile(report, "utf8")) as {
+    testResults: { name: string }[];
+  };
+  expect(result).toMatchObject({ numPendingTests: 0, numFailedTests: 0 });
+  expect(
+    result.testResults.map(({ name }) => resolve(name)).toSorted(),
+  ).toEqual(
+    [curated, shared, affected].map((path) => resolve(path)).toSorted(),
+  );
+});
+
+it("runs each selected file on one shard and still permits developer case filters", async () => {
   const file = "tests/evaluation/reasonMarker.test.ts";
   const files = [file, "tests/evaluation/recordPredicateGuard.test.ts"];
   const root = await createTestTempDirectory("rea-selected-cases-");
@@ -1066,7 +1673,7 @@ it("runs each selected file on one shard and still permits developer case filter
 
   const devReport = join(root, "developer.json");
   await execute(process.execPath, [
-    exact,
+    exactRunner,
     "run",
     "-t",
     "counts an unmarked slice",
@@ -1140,3 +1747,89 @@ it.each([
     );
   },
 );
+
+it("traces Vitest unmock calls alongside direct module importers", () => {
+  const changed = "src/domain/Value.ts";
+  const direct = "src/domain/Value.test.ts";
+  const delayed = "tests/boundary/cli/delayed.test.ts";
+  const hoisted = "tests/boundary/cli/hoisted.test.ts";
+  const sources = {
+    [changed]: "",
+    [direct]: 'import "./Value.js";',
+    [delayed]: 'vi.doUnmock("../../../src/domain/Value.js");',
+    [hoisted]: 'vi.unmock("../../../src/domain/Value.js");',
+    "tests/boundary/cli/other.test.ts":
+      'other.unmock("../../../src/domain/Value.js");',
+  };
+  expect(selectedFiles(plan([changed], sources))).toEqual([
+    direct,
+    delayed,
+    hoisted,
+  ]);
+});
+
+it("adds fixture URL readers with a static extension after interpolation", () => {
+  const fixture = "tests/fixtures/cards/item.json";
+  const exact = "tests/boundary/cli/exact.test.ts";
+  const dynamic = "tests/boundary/cli/dynamic.test.ts";
+  const sources = {
+    [fixture]: "{}",
+    [dynamic]: "new URL(`../../fixtures/cards/${name}.json`, import.meta.url);",
+    "tests/boundary/cli/other.test.ts":
+      "new URL(`../../fixtures/other/${name}.json`, import.meta.url);",
+  };
+  expectFullPlan(
+    plan([fixture], sources),
+    `Input is not traced to tests: ${fixture}`,
+  );
+  expect(
+    selectedFiles(
+      plan([fixture], {
+        ...sources,
+        [exact]: 'new URL("../../fixtures/cards/item.json", import.meta.url);',
+      }),
+    ),
+  ).toEqual([dynamic, exact]);
+});
+
+it("traces filename-only module-relative fixture URLs in adjacent helpers", () => {
+  const fixture = "tests/fixtures/cards/item.json";
+  const direct = "tests/boundary/cli/direct.test.ts";
+  const filename = "tests/boundary/cli/filename.test.ts";
+  const template = "tests/boundary/cli/template.test.ts";
+  const wrongBase = "tests/boundary/cli/wrong-base.test.ts";
+  const sources = {
+    [fixture]: "{}",
+    [direct]: 'new URL("../../fixtures/cards/item.json", import.meta.url);',
+    [filename]: 'import "../../fixtures/cards/filename.js";',
+    "tests/fixtures/cards/filename.ts":
+      'new URL("item.json", import.meta.url);',
+    [template]: 'import "../../fixtures/cards/template.js";',
+    "tests/fixtures/cards/template.ts":
+      "new URL(`${name}.json`, import.meta.url);",
+    [wrongBase]: 'import "../../fixtures/cards/wrong-base.js";',
+    "tests/fixtures/cards/wrong-base.ts":
+      'new URL("item.json", base); import "item.json";',
+  };
+  expect(selectedFiles(plan([fixture], sources))).toEqual([
+    direct,
+    filename,
+    template,
+  ]);
+});
+
+it("resolves bare relative fixture URLs only against the module URL", () => {
+  const fixture = "tests/fixtures/cards/item.json";
+  const direct = "tests/boundary/cli/direct.test.ts";
+  const indirect = "tests/boundary/cli/indirect.test.ts";
+  const sources = {
+    [fixture]: "{}",
+    [direct]: 'new URL("../../fixtures/cards/item.json", import.meta.url);',
+    [indirect]: 'import "../../fixtures/read.js";',
+    "tests/fixtures/read.ts": 'new URL("cards/item.json", import.meta.url);',
+    "tests/boundary/cli/other.test.ts": 'import "../../fixtures/other.js";',
+    "tests/fixtures/other.ts":
+      'new URL("cards/item.json", base); import "cards/item.json";',
+  };
+  expect(selectedFiles(plan([fixture], sources))).toEqual([direct, indirect]);
+});
