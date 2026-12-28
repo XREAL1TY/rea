@@ -5,6 +5,7 @@ import {
   projectForTest,
 } from "../lib/test-projects.mjs";
 import {
+  CI_LANES,
   FULL_COVERAGE_REPORT_INPUTS,
   JOB_TIMINGS,
   PR_CI_HEALTH_INPUTS,
@@ -16,19 +17,138 @@ import {
 import {
   CACHE_RETENTION_SCRIPT,
   CACHE_RETENTION_WORKFLOW,
+  CHANGE_PLAN_INPUTS,
   CI_CHANGE_SCOPE_TEST,
+  CI_TEST_DOCS,
+  CI_TEST_SELECTION_TEST,
   CURATED_WINDOWS_TEST,
   LANE_PATHS,
   PLATFORM_GATE_INPUTS,
+  SELECTION_TEST_FIXTURES,
   TEST_OWNERS,
   TEST_REFERENCES,
 } from "./scopes.mjs";
 import { MODULE_TEST_OWNERS } from "./test-owners.mjs";
 import { isFixturePath, mayImport, referencesOf } from "./test-references.mjs";
+import { CI_WORKFLOW } from "./workflow-steps.mjs";
+
+export async function providerCoverageTests(selected) {
+  const references = new Set();
+  if (
+    selected === undefined ||
+    selected.includes("tests/conformance/providerCapabilityConformance.test.ts")
+  ) {
+    const { PROVIDER_CAPABILITY_CONFORMANCE } =
+      await import("../../tests/conformance/providerCapabilityCases.ts");
+    for (const entry of Object.values(PROVIDER_CAPABILITY_CONFORMANCE))
+      for (const path of entry.cases ?? []) references.add(path);
+  }
+  if (
+    selected === undefined ||
+    selected.includes("tests/evaluation/providerLifecycleCoverage.test.ts")
+  ) {
+    const { PROVIDER_LIFECYCLE_COVERAGE } =
+      await import("../../tests/support/providerLifecycleCoverage.ts");
+    for (const { stages } of Object.values(PROVIDER_LIFECYCLE_COVERAGE))
+      for (const stage of Object.values(stages))
+        if (stage.kind === "covered")
+          for (const { path } of stage.tests) references.add(path);
+  }
+  return [...references];
+}
+
+export async function additionalCheckoutTests(files, listTests) {
+  const inputs = new Set(workflowCheckoutTests(files, listTests));
+  if (files.includes(CI_TEST_SELECTION_TEST))
+    for (const path of Object.values(SELECTION_TEST_FIXTURES)) inputs.add(path);
+  for (const path of await providerCoverageTests(files)) inputs.add(path);
+  for (const path of files) inputs.delete(path);
+  return [...inputs];
+}
+
+export function workflowCheckoutTests(files, listTests) {
+  const testsIn = ({ paths }) =>
+    paths.filter(
+      (pattern) => pattern.startsWith("tests/") || pattern.endsWith(".test.ts"),
+    );
+  const patterns = [];
+  if (files.includes(CI_CHANGE_SCOPE_TEST))
+    patterns.push(
+      ...testsIn(CI_LANES.reverse_tools),
+      ...testsIn(CI_LANES.packet_capture),
+      ...testsIn(CI_LANES.rizin_provider),
+    );
+  if (files.includes(CURATED_WINDOWS_TEST))
+    patterns.push(
+      ...testsIn(CI_LANES.package),
+      ...CI_LANES.package.earlyInputs,
+      "tests/evaluation/package/**/*.test.ts",
+    );
+  if (!patterns.length) return [];
+  const rules = patterns.map((pattern) => ({
+    pattern,
+    prefix: pattern.split(/[*?[{(!]/u, 1)[0],
+  }));
+  return listTests().filter((path) =>
+    rules.some(
+      ({ pattern, prefix }) =>
+        path.startsWith(prefix) && matchesGlob(path, pattern),
+    ),
+  );
+}
+
+export const isCheckoutTest = (path) =>
+  /^(src|tests)\/[\w./-]+\.test\.ts$/u.test(path);
+
+const releaseConfiguration = "tests/conformance/releaseConfiguration.test.ts";
+const cursorPlugin = "tests/conformance/cursorPlugin.test.ts";
+const readmeConsistency = "tests/conformance/readmeConsistency.test.ts";
+const productCatalog = "tests/boundary/filesystem/productCatalog.test.ts";
+const cliParity = "tests/boundary/cli/cliParityGoldens.test.ts";
+const testResources = {
+  "CHANGELOG.md": [releaseConfiguration],
+  "assets/rea-plugin.png": [cursorPlugin],
+  ".cursor-plugin/": [releaseConfiguration, cursorPlugin],
+  "licenses/": ["tests/boundary/process/packageNoticeLinks.test.ts"],
+  "docs/readme/": [readmeConsistency, productCatalog, CI_CHANGE_SCOPE_TEST],
+  "docs/verification/analysis-efficiency/": [readmeConsistency],
+  "docs/development/": [productCatalog],
+  "docs/getting-started/": [
+    productCatalog,
+    readmeConsistency,
+    releaseConfiguration,
+    cursorPlugin,
+  ],
+  "docs/providers/": [
+    productCatalog,
+    "tests/conformance/architectureVariantDocs.test.ts",
+  ],
+  "docs/reference/": [
+    productCatalog,
+    "src/domain/numericLimitRegistry.test.ts",
+    "tests/conformance/artifactComparisonDocs.test.ts",
+  ],
+  "tests/fixtures/cli-parity/": [cliParity],
+  "tests/support/analysis-efficiency/": [
+    readmeConsistency,
+    "tests/boundary/browser/electronActiveHook.test.ts",
+    "tests/boundary/cli/nativeEfficiencyComparison.test.ts",
+    "tests/evaluation/analysisEfficiencyComparison.test.ts",
+  ],
+};
+
+export function testResourceRules(includesTest, inherited = []) {
+  return Object.entries(testResources)
+    .filter(([, readers]) => !readers.some(includesTest))
+    .map(([path]) => "!/" + path)
+    .filter((rule) => !inherited.includes(rule));
+}
+
+export const builtTestResourceRules = () =>
+  testResourceRules((test) => projectForTest(test).group === "built");
 
 export function testCheckout(rules, files = []) {
-  if (files.some((path) => !/^(src|tests)\/[\w./-]+\.test\.ts$/u.test(path)))
-    return "";
+  if (!files.every(isCheckoutTest)) return "";
   return JSON.stringify(
     [...rules, ...files.map((path) => "/" + path)].join("\n"),
   );
@@ -228,6 +348,7 @@ const NIX_CHECK_INPUTS = new Set([
   "nix/test-home-manager.nix",
   "nix/test-vm.nix",
 ]);
+export const isNixCheckInput = (path) => NIX_CHECK_INPUTS.has(path);
 const NIX_CHECK_TESTS = [
   "tests/boundary/filesystem/ciBuildArchives.test.ts",
   "tests/boundary/filesystem/nixRegistration.test.ts",
@@ -262,15 +383,22 @@ const ROUTING_TESTS = [
   "tests/boundary/filesystem/ciQualification.test.ts",
   "tests/boundary/filesystem/ciRequiredLanes.test.ts",
   "tests/boundary/filesystem/ciTestReports.test.ts",
-  "tests/evaluation/ciTestSelection.test.ts",
+  CI_TEST_SELECTION_TEST,
   CURATED_WINDOWS_TEST,
 ];
-const CI_TEST_DOCS = new Set([
-  "CHANGELOG.md",
-  "docs/development/testing.md",
-  "docs/testing-lanes.md",
-]);
 const CI_TEST_GROUPS = [
+  {
+    kind: "CI workflow",
+    inputs: [CI_WORKFLOW],
+    tests: [
+      ...SHARED_WORKFLOW_TESTS,
+      ...ROUTING_TESTS,
+      "tests/boundary/filesystem/ciDarwinGatedTests.test.ts",
+      "tests/boundary/filesystem/ciStaticArtifacts.test.ts",
+      "tests/boundary/filesystem/ciVerifiedPackage.test.ts",
+      "tests/boundary/filesystem/releaseWorkflow.test.ts",
+    ],
+  },
   {
     kind: "module owners",
     inputs: [TEST_OWNERS],
@@ -291,7 +419,7 @@ const CI_TEST_GROUPS = [
   },
   {
     kind: "change planner",
-    inputs: ["scripts/ci/change-plan.mjs", "scripts/ci/change-plan.d.mts"],
+    inputs: CHANGE_PLAN_INPUTS,
     tests: [...SHARED_WORKFLOW_TESTS, ...ROUTING_TESTS],
   },
   {
@@ -334,7 +462,7 @@ const CI_TEST_GROUPS = [
       "tests/boundary/filesystem/ciDarwinGatedTests.test.ts",
       "tests/boundary/filesystem/ciTestProjects.test.ts",
       "tests/boundary/filesystem/ciTestReports.test.ts",
-      "tests/evaluation/ciTestSelection.test.ts",
+      CI_TEST_SELECTION_TEST,
       CURATED_WINDOWS_TEST,
     ],
   },
@@ -352,6 +480,10 @@ const ciTestGroupFor = (path) =>
   CI_TEST_GROUPS.find(({ inputs }) => inputs.includes(path));
 const EXPLICIT_TEST_OWNERS = [
   ...ROUTING_TESTS.map((test) => [LANE_PATHS, test]),
+  ...Object.values(SELECTION_TEST_FIXTURES).map((path) => [
+    path,
+    CI_TEST_SELECTION_TEST,
+  ]),
   ...FULL_COVERAGE_REPORT_INPUTS.flatMap((path) =>
     [
       CI_CHANGE_SCOPE_TEST,
@@ -375,10 +507,7 @@ const EXPLICIT_TEST_OWNERS = [
     "tests/boundary/pcap/pcapProviderCrossPlatform.test.ts",
     "tests/boundary/pcap/pcapProviderWindowsStubs.test.ts",
   ].map((owner) => ["tests/fixtures/pcap/{tshark,capinfos}-stub.cmd", owner]),
-  [
-    "tests/fixtures/cli-parity/*.txt",
-    "tests/boundary/cli/cliParityGoldens.test.ts",
-  ],
+  ["tests/fixtures/cli-parity/*.txt", cliParity],
   [
     "tests/boundary/cli/cliContractSchemaParity.uncomparable.json",
     "tests/boundary/cli/cliContractSchemaParity.test.ts",
@@ -393,10 +522,12 @@ const WEBSITE_WORKFLOW_TEST =
   "tests/boundary/filesystem/releaseWorkflow.test.ts";
 const VERIFIER_WORKFLOW_OWNERS = new Map(
   Object.entries({
+    codeql: ["tests/boundary/filesystem/ciCodeqlScope.test.ts"],
     "ghidra-bridge-sources": [
       PROVIDER_CHECKOUT_TEST,
       "tests/boundary/filesystem/ghidraBridgeSources.test.ts",
     ],
+    nix: NIX_CHECK_TESTS,
     "real-agentenv": [PROVIDER_CHECKOUT_TEST],
     "real-android-metadata": [],
     "real-apk-signature": [PROVIDER_CHECKOUT_TEST],
@@ -405,8 +536,18 @@ const VERIFIER_WORKFLOW_OWNERS = new Map(
     "real-client-registration": [
       "tests/boundary/filesystem/ciBuildArchives.test.ts",
     ],
+    "real-cutter": [
+      PROVIDER_CHECKOUT_TEST,
+      "tests/boundary/cli/cutterVerifierPlatform.test.ts",
+    ],
     "real-evm-interface": [],
+    "real-ghidra-windows": [
+      PROVIDER_CHECKOUT_TEST,
+      "tests/conformance/providers/ghidra/realGhidraWindowsWorkflow.test.ts",
+    ],
     "real-go-binary": [PROVIDER_CHECKOUT_TEST],
+    "real-hopper": [PROVIDER_CHECKOUT_TEST],
+    "real-hopper-linux": [PROVIDER_CHECKOUT_TEST],
     "real-javascript-recovery": [PROVIDER_CHECKOUT_TEST],
     "real-jvm-archives": [
       "tests/boundary/filesystem/realJvmArchivesWorkflow.test.ts",
@@ -435,7 +576,7 @@ const VERIFIER_WORKFLOW_OWNERS = new Map(
 const TEST_INVENTORY_OWNER = "tests/boundary/filesystem/ciTestProjects.test.ts";
 const explicitTestOwners = (path) => [
   ...new Set([
-    ...(NIX_CHECK_INPUTS.has(path) ? NIX_CHECK_TESTS : []),
+    ...(isNixCheckInput(path) ? NIX_CHECK_TESTS : []),
     ...(VERIFIER_WORKFLOW_OWNERS.get(path) ?? []),
     ...(ciTestGroupFor(path)?.tests ?? []),
     ...EXPLICIT_TEST_OWNERS.filter(([pattern]) =>
@@ -445,7 +586,8 @@ const explicitTestOwners = (path) => [
   ]),
 ];
 const isVerifier = (path) =>
-  /^scripts\/(verify-[^/]+|verify\/.+)\.mjs$/u.test(path);
+  /^scripts\/(verify-[^/]+|verify\/.+)\.m[jt]s$/u.test(path);
+const isTypedVerifier = (path) => path.endsWith(".mts") && isVerifier(path);
 const isScriptLibrary = (path) =>
   !isCheckerInput(path) &&
   /^scripts\/(?:lib|fixtures)\/.+\.m?[jt]s$/u.test(path);
@@ -464,7 +606,7 @@ const isHelper = (path) =>
 const STATIC_CHECKER_CONFIG =
   /^(?:tsconfig(?:\..+)?\.json|\.oxlintrc\.json|\.oxfmtrc\.json|\.jscpd\.json|knip\.json|stryker(?:\..+)?\.config\.mjs)$/u;
 const isScriptConsumer = (path) =>
-  !isHelper(path) &&
+  (!isHelper(path) || isTypedVerifier(path)) &&
   !isCheckerInput(path) &&
   !STATIC_CHECKER_CONFIG.test(path) &&
   !path.startsWith(".github/ISSUE_TEMPLATE/") &&
@@ -487,6 +629,7 @@ const isProse = (path) =>
   path.startsWith("licenses/");
 const requiresTestConsumer = (path) =>
   (isFixturePath(path) ||
+    isTypedVerifier(path) ||
     (path.startsWith("tests/support/") && path.endsWith(".ts"))) &&
   !isTest(path) &&
   !isProse(path) &&
@@ -533,10 +676,13 @@ export function traceAffectedTests({ files, snapshot }) {
         untraced.push(`Mixed ${kind} change: ${path}`);
     }
   };
-  if (files.includes(LANE_PATHS))
+  const isOwnedWorkflow = (path) => VERIFIER_WORKFLOW_OWNERS.has(path);
+  const changesPathTable = files.includes(LANE_PATHS);
+  if (changesPathTable)
     checkCompanions(
       "lane path",
-      (path) => path === LANE_PATHS || path === "CHANGELOG.md",
+      (path) =>
+        path === LANE_PATHS || path === "CHANGELOG.md" || isOwnedWorkflow(path),
     );
   for (const { kind, inputs } of CI_TEST_GROUPS) {
     if (!files.some((path) => inputs.includes(path))) continue;
@@ -548,22 +694,23 @@ export function traceAffectedTests({ files, snapshot }) {
       (path) => inputs.includes(path) || CI_TEST_DOCS.has(path),
     );
   }
-  if (files.some((path) => NIX_CHECK_INPUTS.has(path))) {
+  if (files.some(isNixCheckInput)) {
     if (!trackedSet.has(".github/workflows/nix.yml"))
       untraced.push("Missing Nix check workflow");
     checkCompanions(
       "Nix check",
       (path) =>
-        NIX_CHECK_INPUTS.has(path) ||
+        isNixCheckInput(path) ||
         path === "CHANGELOG.md" ||
+        path === "CONTRIBUTING.md" ||
         path === "docs/getting-started/installation.md",
     );
   }
-  if (files.some((path) => VERIFIER_WORKFLOW_OWNERS.has(path)))
+  if (!changesPathTable && files.some(isOwnedWorkflow))
     checkCompanions(
       "verifier workflow",
       (path) =>
-        VERIFIER_WORKFLOW_OWNERS.has(path) ||
+        isOwnedWorkflow(path) ||
         CI_TEST_DOCS.has(path) ||
         path === "tests/support/workflowGit.ts" ||
         path === "tests/support/workflowSteps.ts",
@@ -593,6 +740,18 @@ export function traceAffectedTests({ files, snapshot }) {
   const changedNonModuleFixtures = files.filter(isNonModuleFixture);
   const changedTests = files.filter(isTest);
   for (const path of changedTests) select(path, "changed");
+  if (files.includes(CI_WORKFLOW)) {
+    const reader = "tests/support/workflowSteps.ts";
+    if (!trackedSet.has(reader))
+      untraced.push(`Missing CI workflow reader: ${reader}`);
+    changedModules.push(reader);
+    for (const path of tests)
+      if (
+        path.startsWith("tests/boundary/filesystem/ci") ||
+        sourceOf(path).includes("ci.yml")
+      )
+        select(path, "owner");
+  }
 
   const removedTests = changedTests.filter((path) => !trackedSet.has(path));
   if (removedTests.length) {
@@ -667,7 +826,10 @@ export function traceAffectedTests({ files, snapshot }) {
   };
 
   for (const input of files.filter(requiresTestConsumer))
-    if (!hasTestConsumer(input))
+    if (
+      (isTypedVerifier(input) && !trackedSet.has(input)) ||
+      !hasTestConsumer(input)
+    )
       untraced.push(`Input is not traced to tests: ${input}`);
   for (const library of changedModules.filter(isScriptLibrary))
     if (!hasTestConsumer(library))
@@ -757,12 +919,15 @@ export function planTestSelection({
   tier,
   code,
   packageChecks,
+  workflowStepsOnly = false,
   snapshot,
 }) {
   if (event !== "pull_request" || tier !== "fast")
     return full("Main, ci:full and qualification runs execute every test");
   if (!code) return full("No portable tests run for this change");
   if (!files.length) return full("No changed paths available");
+  if (files.includes(CI_WORKFLOW) && !workflowStepsOnly)
+    return full(`Input is not traced to tests: ${CI_WORKFLOW}`);
   const untracedPath = files.map(untracedInput).find(Boolean);
   if (untracedPath !== undefined) return full(untracedPath);
   const { selected, untraced } = traceAffectedTests({ files, snapshot });
